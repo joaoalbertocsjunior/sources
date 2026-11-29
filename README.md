@@ -40,30 +40,30 @@ Download the precompiled binary for your platform from [Releases](https://github
 # Linux x86_64
 curl -Lo sources https://github.com/joaoalbertocsjunior/sources/releases/latest/download/sources-linux-x86_64
 chmod +x sources
-./sources --rpc 0.0.0.0:7000 --http 0.0.0.0:8080
+./sources --m2m 0.0.0.0:7000 --http 0.0.0.0:8080
 ```
 
 ```bash
 # macOS arm64
 curl -Lo sources https://github.com/joaoalbertocsjunior/sources/releases/latest/download/sources-macos-arm64
 chmod +x sources
-./sources --rpc 0.0.0.0:7000 --http 0.0.0.0:8080
+./sources --m2m 0.0.0.0:7000 --http 0.0.0.0:8080
 ```
 
 ```powershell
 # Windows x86_64
 Invoke-WebRequest -Uri https://github.com/joaoalbertocsjunior/sources/releases/latest/download/sources-windows-x86_64.exe -OutFile sources.exe
-.\sources.exe --rpc 0.0.0.0:7000 --http 0.0.0.0:8080
+.\sources.exe --m2m 0.0.0.0:7000 --http 0.0.0.0:8080
 ```
 
 No Python, Rust, or other runtime required on the target host. Spawn it as a subprocess and call it over HTTP/JSON-RPC 2.0.
 
 ```
 Options:
-  --rpc  ADDR   JSON-RPC 2.0 listen address  [default: 0.0.0.0:7000]
+  --m2m  ADDR   JSON-RPC 2.0 listen address  [default: 0.0.0.0:7000]
   --http ADDR   HTTP control plane address    [default: 0.0.0.0:8080]
   --data DIR    Persistence directory         [optional]
-  --no-rpc      Disable the JSON-RPC server
+  --no-m2m      Disable the JSON-RPC server
   --no-http     Disable the HTTP control server
 ```
 
