@@ -40,30 +40,30 @@ Download the precompiled binary for your platform from [Releases](https://github
 # Linux x86_64
 curl -Lo sources https://github.com/joaoalbertocsjunior/sources/releases/latest/download/sources-linux-x86_64
 chmod +x sources
-./sources --m2m 0.0.0.0:7000 --http 0.0.0.0:8080
+./sources --rpc 0.0.0.0:7000 --http 0.0.0.0:8080
 ```
 
 ```bash
 # macOS arm64
 curl -Lo sources https://github.com/joaoalbertocsjunior/sources/releases/latest/download/sources-macos-arm64
 chmod +x sources
-./sources --m2m 0.0.0.0:7000 --http 0.0.0.0:8080
+./sources --rpc 0.0.0.0:7000 --http 0.0.0.0:8080
 ```
 
 ```powershell
 # Windows x86_64
 Invoke-WebRequest -Uri https://github.com/joaoalbertocsjunior/sources/releases/latest/download/sources-windows-x86_64.exe -OutFile sources.exe
-.\sources.exe --m2m 0.0.0.0:7000 --http 0.0.0.0:8080
+.\sources.exe --rpc 0.0.0.0:7000 --http 0.0.0.0:8080
 ```
 
 No Python, Rust, or other runtime required on the target host. Spawn it as a subprocess and call it over HTTP/JSON-RPC 2.0.
 
 ```
 Options:
-  --m2m  ADDR   JSON-RPC 2.0 listen address  [default: 0.0.0.0:7000]
+  --rpc  ADDR   JSON-RPC 2.0 listen address  [default: 0.0.0.0:7000]
   --http ADDR   HTTP control plane address    [default: 0.0.0.0:8080]
   --data DIR    Persistence directory         [optional]
-  --no-m2m      Disable the JSON-RPC server
+  --no-rpc      Disable the JSON-RPC server
   --no-http     Disable the HTTP control server
 ```
 
@@ -154,7 +154,7 @@ server.serve().await?;
 
 ---
 
-## RPC — JSON-RPC 2.0 (M2M)
+## RPC — JSON-RPC 2.0
 
 Expose your registry over JSON-RPC 2.0 so any language can call it over HTTP:
 
@@ -209,7 +209,7 @@ server.serve().await?;
 
 ## Dynamic kind registration
 
-New adapter **kinds** (types) can be registered at runtime without recompiling — over both HTTP and M2M.
+New adapter **kinds** (types) can be registered at runtime without recompiling — over both HTTP and RPC.
 
 **Over HTTP:**
 
@@ -224,7 +224,7 @@ curl -X POST http://localhost:8080/sources/kinds \
 # → {"kind":"my_script","status":"registered"}
 ```
 
-**Over M2M (JSON-RPC 2.0):**
+**Over RPC (JSON-RPC 2.0):**
 
 ```bash
 curl -X POST http://localhost:7000/rpc \

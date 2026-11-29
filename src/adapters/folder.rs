@@ -1,45 +1,46 @@
-//! FolderAdapter — recursive glob scan of a local directory.
+//! FolderAdapter — recursive scan of a local directory.
 //!
 //! Rust port of `source_adapters/folder.py`.
 //! Unlike DirectoryAdapter (direct children only), FolderAdapter walks the
-//! entire subtree matching a glob pattern.
+//! entire subtree and emits one SourceEvent per file found.
 
-use crate::adapter::{SourceAdapter, SourceError, SourceRecord};
+use crate::adapter::{AdapterError, SourceAdapter, SourceEvent};
 use async_trait::async_trait;
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde_json::json;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct FolderAdapter {
+    id: String,
+    path: String,
     max_files: usize,
 }
 
 impl FolderAdapter {
-    pub fn new(max_files: usize) -> Self {
-        FolderAdapter { max_files }
+    pub fn new(id: impl Into<String>, path: impl Into<String>, max_files: usize) -> Self {
+        FolderAdapter {
+            id: id.into(),
+            path: path.into(),
+            max_files,
+        }
     }
 
-    fn now() -> f64 {
+    fn unix_now() -> f64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0)
     }
 
-    fn folder_path(record: &SourceRecord) -> Result<String, SourceError> {
-        record
-            .config
-            .get("path")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_owned())
-            .ok_or_else(|| SourceError::Config("config.path required".into()))
-    }
-
     /// Collect all files under `dir` recursively, up to `max`.
-    fn walk_dir(dir: &Path, rows: &mut Vec<HashMap<String, Value>>, max: usize, source_id: &str, now: f64) {
-        if rows.len() >= max {
+    fn walk_dir(
+        dir: &Path,
+        events: &mut Vec<SourceEvent>,
+        max: usize,
+        source_id: &str,
+        now: f64,
+    ) {
+        if events.len() >= max {
             return;
         }
         let entries = match std::fs::read_dir(dir) {
@@ -47,131 +48,62 @@ impl FolderAdapter {
             Err(_) => return,
         };
         for entry in entries.flatten() {
-            if rows.len() >= max {
+            if events.len() >= max {
                 break;
             }
             let path = entry.path();
-            // Skip symlinks.
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
+            // Skip symlinks.
             if meta.file_type().is_symlink() {
                 continue;
             }
             if path.is_dir() {
-                Self::walk_dir(&path, rows, max, source_id, now);
+                Self::walk_dir(&path, events, max, source_id, now);
             } else if path.is_file() {
-                let mut row = HashMap::new();
-                row.insert("path".into(), Value::String(path.display().to_string()));
-                row.insert(
-                    "name".into(),
-                    Value::String(
-                        path.file_name()
+                let event = SourceEvent {
+                    source_id: source_id.to_owned(),
+                    kind: "folder.file".into(),
+                    payload: json!({
+                        "path": path.display().to_string(),
+                        "name": path.file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default(),
-                    ),
-                );
-                row.insert("size_bytes".into(), json!(meta.len()));
-                row.insert("source_id".into(), Value::String(source_id.to_owned()));
-                row.insert(
-                    "observed_at".into(),
-                    Value::Number(
-                        serde_json::Number::from_f64(now)
-                            .unwrap_or(serde_json::Number::from(0)),
-                    ),
-                );
-                rows.push(row);
+                        "size_bytes": meta.len(),
+                    }),
+                    at_unix: now,
+                };
+                events.push(event);
             }
         }
-    }
-}
-
-impl Default for FolderAdapter {
-    fn default() -> Self {
-        FolderAdapter::new(5000)
     }
 }
 
 #[async_trait]
 impl SourceAdapter for FolderAdapter {
-    fn config_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "path":      {"type": "string", "description": "Absolute path to scan"},
-                "max_files": {"type": "integer", "description": "Max files to return"}
-            }
-        })
+    fn id(&self) -> &str {
+        &self.id
     }
 
-    fn actions(&self) -> Vec<String> {
-        vec!["scan".into()]
+    fn kind(&self) -> &str {
+        "folder"
     }
 
-    async fn verify(
-        &self,
-        record: &SourceRecord,
-        _app_config: &HashMap<String, Value>,
-    ) -> Result<HashMap<String, Value>, SourceError> {
-        let path_str = Self::folder_path(record)?;
-        let path = Path::new(&path_str);
-        let mut result = HashMap::new();
-        let ok = path.exists() && path.is_dir() && !path.is_symlink();
-        result.insert("ok".into(), Value::Bool(ok));
-        result.insert("path".into(), Value::String(path_str));
-        Ok(result)
-    }
-
-    async fn sync(
-        &self,
-        record: &SourceRecord,
-        _app_config: &HashMap<String, Value>,
-    ) -> Result<Vec<HashMap<String, Value>>, SourceError> {
-        let path_str = Self::folder_path(record)?;
-        let path = Path::new(&path_str);
+    async fn sync(&mut self) -> Result<Vec<SourceEvent>, AdapterError> {
+        let path = Path::new(&self.path);
         if !path.is_dir() {
-            return Err(SourceError::Io(format!("not a directory: {path_str}")));
+            return Err(AdapterError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("not a directory: {}", self.path),
+            )));
         }
 
-        let max = record
-            .config
-            .get("max_files")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(self.max_files)
-            .min(self.max_files);
-
-        let now = Self::now();
-        let mut rows = Vec::new();
-        Self::walk_dir(path, &mut rows, max, &record.id, now);
-        Ok(rows)
-    }
-
-    async fn act(
-        &self,
-        record: &SourceRecord,
-        app_config: &HashMap<String, Value>,
-        action: &str,
-        _payload: &HashMap<String, Value>,
-    ) -> Result<HashMap<String, Value>, SourceError> {
-        if action == "scan" {
-            let rows = self.sync(record, app_config).await?;
-            let file_count = rows.len();
-            let mut result = HashMap::new();
-            result.insert("file_count".into(), json!(file_count));
-            result.insert(
-                "files".into(),
-                Value::Array(
-                    rows.into_iter()
-                        .map(|r| Value::Object(r.into_iter().collect()))
-                        .collect(),
-                ),
-            );
-            return Ok(result);
-        }
-        Err(SourceError::ActDenied(format!("action '{action}' not supported")))
+        let now = Self::unix_now();
+        let mut events = Vec::new();
+        Self::walk_dir(path, &mut events, self.max_files, self.id(), now);
+        Ok(events)
     }
 }
 
@@ -190,45 +122,35 @@ mod tests {
         dir
     }
 
-    fn make_record(path: &str) -> SourceRecord {
-        let mut config = HashMap::new();
-        config.insert("path".into(), Value::String(path.into()));
-        SourceRecord::new("folder-test", "folder", config)
-    }
-
     #[tokio::test]
     async fn sync_walks_recursively() {
         let dir = setup_tempdir();
-        let record = make_record(dir.path().to_str().unwrap());
-        let adapter = FolderAdapter::default();
-        let rows = adapter.sync(&record, &HashMap::new()).await.unwrap();
+        let mut adapter = FolderAdapter::new(
+            "folder-test",
+            dir.path().to_str().unwrap(),
+            5000,
+        );
+        let events = adapter.sync().await.unwrap();
         // Should find a.txt, b.txt, sub/c.txt = 3 files.
-        assert_eq!(rows.len(), 3, "rows: {rows:?}");
+        assert_eq!(events.len(), 3, "events: {events:?}");
     }
 
     #[tokio::test]
-    async fn verify_valid_dir() {
-        let dir = TempDir::new().unwrap();
-        let record = make_record(dir.path().to_str().unwrap());
-        let adapter = FolderAdapter::default();
-        let result = adapter.verify(&record, &HashMap::new()).await.unwrap();
-        assert_eq!(result["ok"], json!(true));
+    async fn sync_missing_dir_returns_error() {
+        let mut adapter = FolderAdapter::new("folder-test", "/nonexistent", 5000);
+        let err = adapter.sync().await;
+        assert!(matches!(err, Err(AdapterError::Io(_))));
     }
 
     #[tokio::test]
-    async fn verify_missing_dir() {
-        let record = make_record("/nonexistent");
-        let adapter = FolderAdapter::default();
-        let result = adapter.verify(&record, &HashMap::new()).await.unwrap();
-        assert_eq!(result["ok"], json!(false));
-    }
-
-    #[tokio::test]
-    async fn unsupported_action_rejected() {
-        let dir = TempDir::new().unwrap();
-        let record = make_record(dir.path().to_str().unwrap());
-        let adapter = FolderAdapter::default();
-        let err = adapter.act(&record, &HashMap::new(), "delete", &HashMap::new()).await;
-        assert!(matches!(err, Err(SourceError::ActDenied(_))));
+    async fn sync_respects_max_files() {
+        let dir = setup_tempdir();
+        let mut adapter = FolderAdapter::new(
+            "folder-test",
+            dir.path().to_str().unwrap(),
+            2,
+        );
+        let events = adapter.sync().await.unwrap();
+        assert!(events.len() <= 2);
     }
 }

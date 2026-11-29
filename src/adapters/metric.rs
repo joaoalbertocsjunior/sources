@@ -1,18 +1,55 @@
-//! MetricAdapter — collects numeric metrics as SourceRecord rows.
+//! MetricAdapter — collects numeric metrics as SourceEvent rows.
 //!
 //! Rust port of `source_adapters/metric_adapter.py`.
-//! The metric value is supplied externally via config["value"] or config["values"].
+//! The metric value is supplied externally via config at construction time.
 
-use crate::adapter::{SourceAdapter, SourceError, SourceRecord};
+use crate::adapter::{AdapterError, SourceAdapter, SourceEvent};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub struct MetricAdapter;
+pub struct MetricAdapter {
+    id: String,
+    metric_name: String,
+    direction: String,
+    /// Single scalar value (optional).
+    value: Option<f64>,
+    /// Time-series values (optional — takes precedence over `value`).
+    values: Option<Vec<Value>>,
+}
 
 impl MetricAdapter {
-    fn now() -> f64 {
+    pub fn new_scalar(
+        id: impl Into<String>,
+        metric_name: impl Into<String>,
+        direction: impl Into<String>,
+        value: Option<f64>,
+    ) -> Self {
+        MetricAdapter {
+            id: id.into(),
+            metric_name: metric_name.into(),
+            direction: direction.into(),
+            value,
+            values: None,
+        }
+    }
+
+    pub fn new_series(
+        id: impl Into<String>,
+        metric_name: impl Into<String>,
+        direction: impl Into<String>,
+        values: Vec<Value>,
+    ) -> Self {
+        MetricAdapter {
+            id: id.into(),
+            metric_name: metric_name.into(),
+            direction: direction.into(),
+            value: None,
+            values: Some(values),
+        }
+    }
+
+    fn unix_now() -> f64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -22,120 +59,48 @@ impl MetricAdapter {
 
 #[async_trait]
 impl SourceAdapter for MetricAdapter {
-    fn config_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "required": ["metric_name"],
-            "properties": {
-                "metric_name": {"type": "string", "description": "Name of the metric"},
-                "direction":   {"type": "string", "enum": ["nondecreasing", "nonincreasing"]},
-                "value":       {"type": "number", "description": "Current scalar value"},
-                "values":      {"type": "array",  "description": "Time-series values"}
-            }
-        })
+    fn id(&self) -> &str {
+        &self.id
     }
 
-    fn actions(&self) -> Vec<String> {
-        vec!["record".into()]
+    fn kind(&self) -> &str {
+        "metric"
     }
 
-    async fn verify(
-        &self,
-        record: &SourceRecord,
-        _app_config: &HashMap<String, Value>,
-    ) -> Result<HashMap<String, Value>, SourceError> {
-        let name = record
-            .config
-            .get("metric_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let mut result = HashMap::new();
-        result.insert("ok".into(), Value::Bool(!name.is_empty()));
-        result.insert("metric_name".into(), Value::String(name.to_owned()));
-        Ok(result)
-    }
+    async fn sync(&mut self) -> Result<Vec<SourceEvent>, AdapterError> {
+        let now = Self::unix_now();
+        let source_id = self.id().to_owned();
 
-    async fn sync(
-        &self,
-        record: &SourceRecord,
-        _app_config: &HashMap<String, Value>,
-    ) -> Result<Vec<HashMap<String, Value>>, SourceError> {
-        let now = Self::now();
-        let metric_name = record
-            .config
-            .get("metric_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_owned();
-        let direction = record
-            .config
-            .get("direction")
-            .and_then(|v| v.as_str())
-            .unwrap_or("nondecreasing")
-            .to_owned();
-
-        // If "values" is an array, emit one row per entry.
-        if let Some(Value::Array(vals)) = record.config.get("values") {
-            let rows = vals
+        // If values array is set, emit one event per entry.
+        if let Some(vals) = &self.values {
+            let events = vals
                 .iter()
-                .map(|v| {
-                    let mut row = HashMap::new();
-                    row.insert("metric_name".into(), Value::String(metric_name.clone()));
-                    row.insert("direction".into(), Value::String(direction.clone()));
-                    row.insert("value".into(), v.clone());
-                    row.insert("source_id".into(), Value::String(record.id.clone()));
-                    row.insert(
-                        "observed_at".into(),
-                        Value::Number(
-                            serde_json::Number::from_f64(now)
-                                .unwrap_or(serde_json::Number::from(0)),
-                        ),
-                    );
-                    row
+                .map(|v| SourceEvent {
+                    source_id: source_id.clone(),
+                    kind: "metric.observation".into(),
+                    payload: json!({
+                        "metric_name": self.metric_name,
+                        "direction": self.direction,
+                        "value": v,
+                    }),
+                    at_unix: now,
                 })
                 .collect();
-            return Ok(rows);
+            return Ok(events);
         }
 
-        // Otherwise emit a single row with optional scalar "value".
-        let value = record.config.get("value").cloned().unwrap_or(Value::Null);
-        let mut row = HashMap::new();
-        row.insert("metric_name".into(), Value::String(metric_name));
-        row.insert("direction".into(), Value::String(direction));
-        row.insert("value".into(), value);
-        row.insert("source_id".into(), Value::String(record.id.clone()));
-        row.insert(
-            "observed_at".into(),
-            Value::Number(
-                serde_json::Number::from_f64(now)
-                    .unwrap_or(serde_json::Number::from(0)),
-            ),
-        );
-        Ok(vec![row])
-    }
-
-    async fn act(
-        &self,
-        _record: &SourceRecord,
-        _app_config: &HashMap<String, Value>,
-        action: &str,
-        payload: &HashMap<String, Value>,
-    ) -> Result<HashMap<String, Value>, SourceError> {
-        if action == "record" {
-            // Returns the payload with an observed_at timestamp — allows callers
-            // to push metric observations without a full sync.
-            let now = Self::now();
-            let mut result = payload.clone();
-            result.insert(
-                "observed_at".into(),
-                Value::Number(
-                    serde_json::Number::from_f64(now)
-                        .unwrap_or(serde_json::Number::from(0)),
-                ),
-            );
-            return Ok(result);
-        }
-        Err(SourceError::ActDenied(format!("action '{action}' not supported")))
+        // Otherwise emit a single event with the optional scalar value.
+        let event = SourceEvent {
+            source_id,
+            kind: "metric.observation".into(),
+            payload: json!({
+                "metric_name": self.metric_name,
+                "direction": self.direction,
+                "value": self.value.map(|v| json!(v)).unwrap_or(Value::Null),
+            }),
+            at_unix: now,
+        };
+        Ok(vec![event])
     }
 }
 
@@ -143,50 +108,32 @@ impl SourceAdapter for MetricAdapter {
 mod tests {
     use super::*;
 
-    fn make_record(metric_name: &str, value: Option<f64>) -> SourceRecord {
-        let mut config = HashMap::new();
-        config.insert("metric_name".into(), Value::String(metric_name.into()));
-        if let Some(v) = value {
-            config.insert("value".into(), json!(v));
-        }
-        SourceRecord::new("metric-test", "metric", config)
-    }
-
     #[tokio::test]
     async fn sync_scalar_value() {
-        let record = make_record("coverage", Some(87.5));
-        let adapter = MetricAdapter;
-        let rows = adapter.sync(&record, &HashMap::new()).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["metric_name"], json!("coverage"));
-        assert_eq!(rows[0]["value"], json!(87.5));
+        let mut adapter = MetricAdapter::new_scalar("m-test", "coverage", "nondecreasing", Some(87.5));
+        let events = adapter.sync().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["metric_name"], json!("coverage"));
+        assert_eq!(events[0].payload["value"], json!(87.5));
     }
 
     #[tokio::test]
     async fn sync_null_when_no_value() {
-        let record = make_record("coverage", None);
-        let adapter = MetricAdapter;
-        let rows = adapter.sync(&record, &HashMap::new()).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["value"], Value::Null);
+        let mut adapter = MetricAdapter::new_scalar("m-test", "coverage", "nondecreasing", None);
+        let events = adapter.sync().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["value"], Value::Null);
     }
 
     #[tokio::test]
     async fn sync_array_values() {
-        let mut config = HashMap::new();
-        config.insert("metric_name".into(), Value::String("latency_ms".into()));
-        config.insert("values".into(), json!([10, 20, 30]));
-        let record = SourceRecord::new("m-test", "metric", config);
-        let adapter = MetricAdapter;
-        let rows = adapter.sync(&record, &HashMap::new()).await.unwrap();
-        assert_eq!(rows.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn unsupported_action_rejected() {
-        let record = make_record("x", None);
-        let adapter = MetricAdapter;
-        let err = adapter.act(&record, &HashMap::new(), "delete", &HashMap::new()).await;
-        assert!(matches!(err, Err(SourceError::ActDenied(_))));
+        let mut adapter = MetricAdapter::new_series(
+            "m-test",
+            "latency_ms",
+            "nondecreasing",
+            vec![json!(10), json!(20), json!(30)],
+        );
+        let events = adapter.sync().await.unwrap();
+        assert_eq!(events.len(), 3);
     }
 }
